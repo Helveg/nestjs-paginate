@@ -610,20 +610,37 @@ function resolveTerminal(metadata: EntityMetadata, column: string): { isRelation
  *
  * A path that ends on a relation names no value of its own, and TypeORM compiles it to an ORDER BY
  * over a column its paginated DISTINCT subquery never selects (`column distinctAlias.__root_<fk>
- * does not exist`). A Postgres `json` column has no ordering operators at all. Ordering *through* a
- * to-many (`toys.id`) names a value and stays allowed.
+ * does not exist`). Ordering *through* a to-many (`toys.id`) does name a value and stays allowed,
+ * as does a JSON column, which is ordered as `jsonb`.
  */
 export function isOrderableColumn(metadata: EntityMetadata, column: string): boolean {
-    const { isRelation, columnType } = resolveTerminal(metadata, column)
-    return !isRelation && columnType !== 'json'
+    return !resolveTerminal(metadata, column).isRelation
 }
 
 /**
- * Whether `column` names a Postgres `json` column itself rather than a key path into one. Such a
- * column has no equality or comparison operators — there is no `json = unknown` — so a value filter
- * on it cannot be compiled at all. A key path (`col.key`) is read out as text and is fine, as is
- * `$null`. `jsonb`, which does have those operators, is unaffected.
+ * The type of the JSON column `column` names, when it names the column itself rather than a key
+ * path into one; `undefined` otherwise.
+ *
+ * The two are not interchangeable in Postgres: `jsonb` has equality and a total order, `json` has
+ * neither (`operator does not exist: json = unknown`). Casting one to the other is exact and cheap,
+ * so a `json` column is compared and ordered as `jsonb` rather than refused.
  */
-export function isBareJsonColumn(metadata: EntityMetadata, column: string): boolean {
-    return resolveTerminal(metadata, column).columnType === 'json'
+export function bareJsonColumnType(metadata: EntityMetadata, column: string): 'json' | 'jsonb' | undefined {
+    const { columnType } = resolveTerminal(metadata, column)
+    return columnType === 'json' || columnType === 'jsonb' ? columnType : undefined
+}
+
+/** Whether `value` parses as JSON, and so can be compared against a `jsonb` column. */
+export function isJsonValue(value: string): boolean {
+    try {
+        JSON.parse(value)
+        return true
+    } catch {
+        return false
+    }
+}
+
+/** Whether the query builder targets a database with Postgres' `json`/`jsonb` split. */
+export function isPostgres(qb: SelectQueryBuilder<unknown>): boolean {
+    return ['postgres', 'cockroachdb'].includes(qb.connection.options.type)
 }

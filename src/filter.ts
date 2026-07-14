@@ -31,9 +31,11 @@ import {
     extractVirtualProperty,
     fixColumnAlias,
     getPropertiesByColumnName,
-    isBareJsonColumn,
+    bareJsonColumnType,
     isDateColumnType,
     isISODate,
+    isJsonValue,
+    isPostgres,
     JoinMethod,
     JSON_COLUMN_TYPES,
     mergeRelationSchema,
@@ -291,6 +293,15 @@ export function addWhereCondition<T>(
         ? buildPolymorphicCoalesce(qb, column)
         : fixColumnAlias(columnProperties, qb.alias, isRelation, isVirtualProperty, isEmbedded, virtualQuery, qb)
 
+    // Postgres `json` has no comparison operators; `jsonb` has them all, and the cast between the
+    // two is exact, so a `json` column is compared as `jsonb`. A key-path filter is rewritten onto
+    // this same column with a `JsonContains` operator, which emits (and quotes) its own `::jsonb`
+    // cast — casting the alias under it would leave the identifier unquoted, so leave it be.
+    const castJson =
+        !isPolymorphic &&
+        isPostgres(qb) &&
+        bareJsonColumnType(qb.expressionMap.mainAlias.metadata, column) === 'json'
+
     // `~` is not a valid parameter-name character, so sanitise it for polymorphic columns.
     const paramColumn = isPolymorphic ? column.replace(/[^a-zA-Z0-9_]/g, '_') : columnProperties.column
 
@@ -298,8 +309,10 @@ export function addWhereCondition<T>(
         // The suffix keeps parameter names unique when the same column appears in several
         // leaves of a filter expression (e.g. `color=$eq:a OR color=$eq:b`).
         const columnNamePerIteration = `${paramColumn}${index}${paramKeySuffix}`
-        const condition = generatePredicateCondition(qb, paramColumn, columnFilter, alias, isVirtualProperty)
-        const parameters = fixQueryParam(alias, columnNamePerIteration, columnFilter, condition, {
+        const columnAlias =
+            castJson && columnFilter.findOperator?.type !== 'jsonContains' ? `${alias}::jsonb` : alias
+        const condition = generatePredicateCondition(qb, paramColumn, columnFilter, columnAlias, isVirtualProperty)
+        const parameters = fixQueryParam(columnAlias, columnNamePerIteration, columnFilter, condition, {
             [columnNamePerIteration]: columnFilter.findOperator.value,
         })
         if (
@@ -429,24 +442,38 @@ export function parseFilter<T>(
         const allowedOperators = filterableColumns[column]
         const input = query.filter[column]
         const statements = !Array.isArray(input) ? [input] : input
-        // A `json` column has no equality or comparison operators in Postgres, so a value filter on
-        // the column itself compiles to SQL that cannot run (`operator does not exist: json = unknown`).
-        // Only its emptiness is askable; its contents are reached through a key path. This holds
-        // whatever the allowlist says — the blanket `true` included.
-        const bareJson = qb ? isBareJsonColumn(qb.expressionMap.mainAlias.metadata, column) : false
+        // A filter on a JSON column itself (rather than a key path into it) compares whole
+        // documents. That is `jsonb` equality — semantic, so key order and whitespace do not
+        // matter — and it needs a value that is itself JSON. A value that is not (`$eq:foo`)
+        // reaches Postgres as `invalid input syntax for type json`, so refuse it here instead.
+        const bareJson = qb ? bareJsonColumnType(qb.expressionMap.mainAlias.metadata, column) : undefined
         for (const raw of statements) {
             const token = parseFilterToken(raw)
             if (!token) {
                 continue
             }
             if (bareJson && token.operator !== FilterOperator.NULL) {
-                if (throwOnInvalidFilter) {
-                    throw new BadRequestException(
-                        `Column '${column}' is a json column and cannot be compared as a value; ` +
-                            `filter a key path (e.g. '${column}.<key>') or use '$null'`
-                    )
+                // Ordering and pattern-matching whole JSON documents is not something a caller
+                // means to ask for, and `$in`/`$btw` cannot even be spelled: their values are
+                // comma-separated, and a JSON document contains commas.
+                if (token.operator !== FilterOperator.EQ) {
+                    if (throwOnInvalidFilter) {
+                        throw new BadRequestException(
+                            `Filter operator '${token.operator}' is not allowed for json column '${column}'; ` +
+                                `compare the whole document with '$eq', a key path with '${column}.<key>', ` +
+                                `or ask for '$null'`
+                        )
+                    }
+                    continue
                 }
-                continue
+                if (!isJsonValue(token.value)) {
+                    if (throwOnInvalidFilter) {
+                        throw new BadRequestException(
+                            `Filter value for json column '${column}' must be JSON, but got '${token.value}'`
+                        )
+                    }
+                    continue
+                }
             }
             if (allowedOperators === true) {
                 if (token.operator && !isOperator(token.operator)) {

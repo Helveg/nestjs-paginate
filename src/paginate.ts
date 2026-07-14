@@ -33,8 +33,10 @@ import {
     getPropertiesByColumnName,
     getQueryUrlComponents,
     isDateColumnType,
+    bareJsonColumnType,
     isEntityKey,
     isOrderableColumn,
+    isPostgres,
     isFindOperator,
     isISODate,
     isNil,
@@ -830,6 +832,17 @@ export async function paginate<T extends ObjectLiteral>(
                 alias = vcSortAlias
             } else if (isVirtualProperty) {
                 alias = quoteColumn(alias, isMySqlOrMariaDb)
+            }
+
+            // Postgres cannot order a `json` column — it has no ordering operators — but `jsonb`
+            // has a total order, and the cast between them is exact. Order a `json` column as
+            // `jsonb`, so it sorts like the `jsonb` column beside it rather than failing.
+            if (
+                !Array.isArray(order[0]) &&
+                isPostgres(queryBuilder) &&
+                bareJsonColumnType(metadata, order[0] as string) === 'json'
+            ) {
+                alias = `${alias}::jsonb`
             }
 
             if (isMySqlOrMariaDb) {
